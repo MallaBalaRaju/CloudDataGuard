@@ -117,11 +117,13 @@
                     </div>
                 </div>
 
+                <div id="createMessage" class="inline-message"></div>
+
                 <div class="form-actions">
                     <button type="submit" class="primary-btn" id="addSubmitBtn">
                         ✔ Submit &amp; Verify Record (Create)
                     </button>
-                    <button type="button" class="secondary-btn" onclick="fillSampleData()">
+                    <button type="button" class="secondary-btn" id="fillSampleBtn">
                         📝 Fill Sample Demo Data
                     </button>
                 </div>
@@ -136,16 +138,18 @@
                     <p>Unique documents stored in the MongoDB <code>records</code> collection with BSON types and SHA-256 checksums.</p>
                 </div>
                 <div class="header-actions">
-                    <button class="secondary-btn" onclick="loadDashboard()">↻ Refresh List</button>
+                    <button type="button" class="secondary-btn" id="refreshDashboardBtn">↻ Refresh List</button>
                 </div>
             </div>
 
             <!-- Search & Filter Controls -->
             <div class="search-bar">
                 <input type="text" id="searchInput" placeholder="🔍 Search by name, email, phone, category, or SHA-256 hash…">
-                <input type="text" id="filterCategory" placeholder="Filter category…">
-                <button class="primary-btn-sm" onclick="applySearch()">Search</button>
-                <button class="secondary-btn-sm" onclick="clearSearch()">Clear</button>
+                <select id="filterCategory" aria-label="Filter by category">
+                    <option value="">All Categories</option>
+                </select>
+                <button type="button" class="primary-btn-sm" id="searchBtn">Search</button>
+                <button type="button" class="secondary-btn-sm" id="clearSearchBtn">Clear</button>
             </div>
 
             <!-- Records Table -->
@@ -187,10 +191,10 @@
 
             <!-- Tabs -->
             <div class="tab-buttons">
-                <button class="tab-btn active" onclick="switchTab('tabAggregation')">📊 Aggregation Analytics</button>
-                <button class="tab-btn" onclick="switchTab('tabIndexes')">⚡ MongoDB Indexes</button>
-                <button class="tab-btn" onclick="switchTab('tabExplain')">🔍 Query explain() Plan</button>
-                <button class="tab-btn" onclick="switchTab('tabDuplicates')">🛡 Redundancy Audit Logs</button>
+                <button type="button" class="tab-btn active" data-tab="tabAggregation">📊 Aggregation Analytics</button>
+                <button type="button" class="tab-btn" data-tab="tabIndexes">⚡ MongoDB Indexes</button>
+                <button type="button" class="tab-btn" data-tab="tabExplain">🔍 Query explain() Plan</button>
+                <button type="button" class="tab-btn" data-tab="tabDuplicates">🛡 Redundancy Audit Logs</button>
             </div>
 
             <!-- Tab 1: Aggregation Analytics -->
@@ -237,7 +241,7 @@
                 <div class="explain-form">
                     <div class="explain-input-group">
                         <label for="explainField">Field to Query:</label>
-                        <select id="explainField" onchange="suggestExplainValue()">
+                        <select id="explainField">
                             <option value="email">email (Indexed - Unique)</option>
                             <option value="phone">phone (Indexed - Unique)</option>
                             <option value="content_hash">content_hash (Indexed - Unique SHA-256)</option>
@@ -249,7 +253,7 @@
                         <label for="explainValue">Value to Match:</label>
                         <input type="text" id="explainValue" placeholder="Enter value to search…">
                     </div>
-                    <button class="primary-btn explain-btn" onclick="runExplain()">Run explain()</button>
+                    <button type="button" class="primary-btn explain-btn" id="runExplainBtn">Run explain()</button>
                 </div>
 
                 <div id="explainResult" class="explain-result-card" style="display:none;">
@@ -281,6 +285,7 @@
                         </tbody>
                     </table>
                 </div>
+                <div class="pagination" id="duplicateLogsPagination"></div>
             </div>
         </section>
 
@@ -293,11 +298,11 @@
         <div class="modal">
             <div class="modal-header">
                 <h2 id="viewModalTitle">📄 MongoDB Document Inspection (Read One)</h2>
-                <button class="modal-close-btn" onclick="closeViewModal()" aria-label="Close">&times;</button>
+                <button type="button" class="modal-close-btn" data-close-modal="viewModal" aria-label="Close">&times;</button>
             </div>
             <div id="viewModalBody" class="view-body"></div>
             <div class="modal-actions">
-                <button class="secondary-btn" onclick="closeViewModal()">Close</button>
+                <button type="button" class="secondary-btn" data-close-modal="viewModal">Close</button>
             </div>
         </div>
     </div>
@@ -309,7 +314,7 @@
         <div class="modal">
             <div class="modal-header">
                 <h2 id="editModalTitle">✏️ Update Record (Update)</h2>
-                <button class="modal-close-btn" onclick="closeEditModal()" aria-label="Close">&times;</button>
+                <button type="button" class="modal-close-btn" data-close-modal="editModal" aria-label="Close">&times;</button>
             </div>
 
             <form id="editForm" novalidate>
@@ -345,7 +350,7 @@
                 <div id="editMessage" class="inline-message"></div>
 
                 <div class="modal-actions">
-                    <button type="button" class="secondary-btn" onclick="closeEditModal()">Cancel</button>
+                    <button type="button" class="secondary-btn" data-close-modal="editModal">Cancel</button>
                     <button type="submit" class="primary-btn" id="editSubmitBtn">💾 Save Changes (Update)</button>
                 </div>
             </form>
@@ -355,17 +360,17 @@
     <!-- ══════════════════════════════════
          DELETE OPERATION: CONFIRM MODAL
     ══════════════════════════════════ -->
-    <div id="deleteModal" class="modal-overlay" role="dialog" aria-modal="true">
+    <div id="deleteModal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
         <div class="modal modal-sm">
             <div class="modal-header">
-                <h2>🗑 Confirm Delete (Delete)</h2>
-                <button class="modal-close-btn" onclick="closeDeleteModal()" aria-label="Close">&times;</button>
+                <h2 id="deleteModalTitle">🗑 Confirm Delete (Delete)</h2>
+                <button type="button" class="modal-close-btn" data-close-modal="deleteModal" aria-label="Close">&times;</button>
             </div>
-            <p style="color:#475569;margin-bottom:8px;">Are you sure you want to permanently delete this document from MongoDB?</p>
-            <p style="color:#b91c1c;font-size:13px;font-weight:600;">Document deletion cannot be undone.</p>
+            <p class="delete-warning-text">Are you sure you want to permanently delete this document from MongoDB?</p>
+            <p class="delete-warning-note">Document deletion cannot be undone.</p>
             <div class="modal-actions">
-                <button class="secondary-btn" onclick="closeDeleteModal()">Cancel</button>
-                <button class="danger-btn" id="confirmDeleteBtn" onclick="confirmDelete()">Permanently Delete</button>
+                <button type="button" class="secondary-btn" data-close-modal="deleteModal">Cancel</button>
+                <button type="button" class="danger-btn" id="confirmDeleteBtn">Permanently Delete</button>
             </div>
         </div>
     </div>

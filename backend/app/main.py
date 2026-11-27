@@ -1,10 +1,14 @@
+import logging
 import os
-from fastapi import FastAPI
+from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.app.database import client
 from backend.app.routes.records import router as records_router, get_statistics
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="CloudDataGuard",
@@ -50,12 +54,15 @@ def database_status():
             "database": "MongoDB",
             "status": "connected"
         }
-    except Exception as e:
-        return {
-            "database": "MongoDB",
-            "status": "connection failed",
-            "error": str(e)
-        }
+    except Exception:
+        logger.exception("MongoDB connection health check failed")
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "database": "MongoDB",
+                "status": "connection failed"
+            }
+        )
 
 
 # ========================================

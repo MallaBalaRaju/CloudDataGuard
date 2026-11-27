@@ -4,16 +4,23 @@
 // Architecture: Full CRUD, MongoDB Aggregation, Indexes, explain() Runner
 // =========================================================================
 
-// Dynamically determine backend API base
 const API = (window.location.origin && window.location.origin.startsWith("http"))
     ? window.location.origin
     : "http://127.0.0.1:8000";
 
+const RECORDS_LIMIT = 15;
+const DUP_LOGS_LIMIT = 10;
+const PHONE_REGEX = /^\+?[\d\s\-()]+$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 // State
-let currentPage     = 1;
-let currentSearch   = "";
+let currentPage = 1;
+let currentDupPage = 1;
+let currentSearch = "";
 let currentCategory = "";
 let pendingDeleteId = null;
+let sampleRecord = null;
+let explainValueEdited = false;
 
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -21,42 +28,104 @@ let pendingDeleteId = null;
 // ═════════════════════════════════════════════════════════════════════════
 
 document.addEventListener("DOMContentLoaded", () => {
-    checkDatabaseStatus();
+    bindEvents();
+    suggestExplainValue();
     loadDashboard();
+});
 
-    // Forms
+function bindEvents() {
+    // Forms & live error clearing
     const recordForm = document.getElementById("recordForm");
-    if (recordForm) recordForm.addEventListener("submit", addRecord);
+    if (recordForm) {
+        recordForm.addEventListener("submit", addRecord);
+        recordForm.addEventListener("input", e => {
+            e.target.classList.remove("input-error");
+            clearInlineMessage("createMessage");
+        });
+    }
 
     const editForm = document.getElementById("editForm");
-    if (editForm) editForm.addEventListener("submit", submitEditRecord);
-
-    // Search enter keys
-    const searchInput = document.getElementById("searchInput");
-    if (searchInput) {
-        searchInput.addEventListener("keydown", e => { if (e.key === "Enter") applySearch(); });
-    }
-    const filterCat = document.getElementById("filterCategory");
-    if (filterCat) {
-        filterCat.addEventListener("keydown", e => { if (e.key === "Enter") applySearch(); });
+    if (editForm) {
+        editForm.addEventListener("submit", submitEditRecord);
+        editForm.addEventListener("input", e => {
+            e.target.classList.remove("input-error");
+            clearInlineMessage("editMessage");
+        });
     }
 
-    // Modal backdrops & escape
+    // Create & Refresh actions
+    document.getElementById("fillSampleBtn")?.addEventListener("click", fillSampleData);
+    document.getElementById("refreshDashboardBtn")?.addEventListener("click", loadDashboard);
+
+    // Search & Category filter
+    document.getElementById("searchBtn")?.addEventListener("click", applySearch);
+    document.getElementById("clearSearchBtn")?.addEventListener("click", clearSearch);
+    document.getElementById("searchInput")?.addEventListener("keydown", e => {
+        if (e.key === "Enter") applySearch();
+    });
+    document.getElementById("filterCategory")?.addEventListener("change", applySearch);
+
+    // Tabs
+    document.querySelectorAll(".tab-btn[data-tab]").forEach(btn => {
+        btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    // Query explain() controls
+    document.getElementById("explainField")?.addEventListener("change", () => {
+        explainValueEdited = false;
+        suggestExplainValue();
+    });
+    document.getElementById("explainValue")?.addEventListener("input", () => {
+        explainValueEdited = true;
+    });
+    document.getElementById("runExplainBtn")?.addEventListener("click", runExplain);
+
+    // Modals (close buttons, backdrop, Escape, confirm delete)
+    document.querySelectorAll("[data-close-modal]").forEach(btn => {
+        btn.addEventListener("click", () => closeModalById(btn.dataset.closeModal));
+    });
+
     ["editModal", "viewModal", "deleteModal"].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) {
-            el.addEventListener("click", e => {
-                if (e.target.id === id) closeAllModals();
-            });
-        }
+        document.getElementById(id)?.addEventListener("click", e => {
+            if (e.target.id === id) closeAllModals();
+        });
     });
 
     document.addEventListener("keydown", e => {
         if (e.key === "Escape") closeAllModals();
     });
 
-    suggestExplainValue();
-});
+    document.getElementById("confirmDeleteBtn")?.addEventListener("click", confirmDelete);
+
+    // Delegated clicks for records table action buttons
+    document.getElementById("recordsTableBody")?.addEventListener("click", e => {
+        const btn = e.target.closest("button[data-action][data-id]");
+        if (!btn) return;
+        const { action, id } = btn.dataset;
+        if (action === "view") openViewModal(id);
+        else if (action === "edit") openEditModal(id);
+        else if (action === "delete") openDeleteModal(id);
+    });
+
+    // Delegated clicks for both paginators
+    bindPaginationHandler("pagination", page => {
+        currentPage = page;
+        loadRecords();
+    });
+    bindPaginationHandler("duplicateLogsPagination", page => {
+        currentDupPage = page;
+        loadDuplicateLogs();
+    });
+}
+
+function bindPaginationHandler(containerId, onPageChange) {
+    document.getElementById(containerId)?.addEventListener("click", e => {
+        const btn = e.target.closest("button[data-page]");
+        if (!btn) return;
+        const page = Number(btn.dataset.page);
+        if (Number.isInteger(page) && page >= 1) onPageChange(page);
+    });
+}
 
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -68,30 +137,32 @@ async function checkDatabaseStatus() {
     try {
         const res = await fetch(`${API}/database-status`);
         const result = await res.json();
-        if (result.status === "connected") {
+        if (res.ok && result.status === "connected") {
             el.textContent = "● MongoDB Connected";
-            el.className   = "status connected";
+            el.className = "status connected";
         } else {
             el.textContent = "● Database Disconnected";
-            el.className   = "status disconnected";
+            el.className = "status disconnected";
         }
     } catch {
         el.textContent = "● API Offline";
-        el.className   = "status disconnected";
+        el.className = "status disconnected";
     }
 }
 
 
 // ═════════════════════════════════════════════════════════════════════════
-// 2. DASHBOARD ORCHESTRATION
+// 2. DASHBOARD ORCHESTRATION (Parallel Fetches)
 // ═════════════════════════════════════════════════════════════════════════
 
 async function loadDashboard() {
-    await checkDatabaseStatus();
-    await loadStatistics();
-    await loadRecords();
-    loadIndexes();
-    loadDuplicateLogs();
+    await Promise.all([
+        checkDatabaseStatus(),
+        loadStatistics(),
+        loadRecords(),
+        loadIndexes(),
+        loadDuplicateLogs(),
+    ]);
 }
 
 
@@ -105,22 +176,39 @@ async function loadStatistics() {
         if (!res.ok) return;
         const stats = await res.json();
 
-        // Cards
-        document.getElementById("totalRecords").textContent     = stats.total_records.toLocaleString();
-        document.getElementById("verifiedRecords").textContent  = stats.verified_records.toLocaleString();
+        document.getElementById("totalRecords").textContent = stats.total_records.toLocaleString();
+        document.getElementById("verifiedRecords").textContent = stats.verified_records.toLocaleString();
         document.getElementById("duplicateRecords").textContent = stats.duplicates_detected.toLocaleString();
 
         const sm = stats.storage_metrics || {};
-        document.getElementById("storedDataSize").textContent   = formatBytes(sm.total_stored_bytes || 0);
-        document.getElementById("savedDataSize").textContent    = formatBytes(sm.total_redundant_bytes_saved || 0);
-        document.getElementById("dedupRatio").textContent       = `${sm.deduplication_ratio_percent || 0}%`;
+        document.getElementById("storedDataSize").textContent = formatBytes(sm.total_stored_bytes || 0);
+        document.getElementById("savedDataSize").textContent = formatBytes(sm.total_redundant_bytes_saved || 0);
+        document.getElementById("dedupRatio").textContent = `${sm.deduplication_ratio_percent || 0}%`;
 
-        // Render category aggregation table
-        renderCategoryTable(stats.categories || []);
-
+        const categories = stats.categories || [];
+        renderCategoryTable(categories);
+        populateCategoryFilter(categories);
     } catch (err) {
         console.error("Stats load error:", err);
     }
+}
+
+function populateCategoryFilter(categories) {
+    const select = document.getElementById("filterCategory");
+    if (!select) return;
+
+    const names = categories
+        .map(c => c.category)
+        .filter(name => name && name !== "Uncategorized");
+
+    if (currentCategory && !names.some(n => n.toLowerCase() === currentCategory.toLowerCase())) {
+        names.push(currentCategory);
+    }
+
+    const matched = names.find(n => n.toLowerCase() === currentCategory.toLowerCase());
+    select.innerHTML = `<option value="">All Categories</option>` +
+        names.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+    select.value = matched || currentCategory;
 }
 
 function renderCategoryTable(categories) {
@@ -153,14 +241,14 @@ async function loadRecords() {
     tbody.innerHTML = `<tr><td colspan="11" class="empty"><span class="spinner"></span> Loading MongoDB records…</td></tr>`;
 
     const params = new URLSearchParams({
-        page:  currentPage,
-        limit: 15,
+        page: currentPage,
+        limit: RECORDS_LIMIT,
     });
-    if (currentSearch)   params.set("search",   currentSearch);
+    if (currentSearch) params.set("search", currentSearch);
     if (currentCategory) params.set("category", currentCategory);
 
     try {
-        const res    = await fetch(`${API}/records/?${params}`);
+        const res = await fetch(`${API}/records/?${params}`);
         if (!res.ok) throw new Error("Failed to load records");
         const result = await res.json();
 
@@ -168,11 +256,18 @@ async function loadRecords() {
 
         if (result.records.length === 0) {
             tbody.innerHTML = `<tr><td colspan="11" class="empty">No records found matching query.</td></tr>`;
-            renderPagination(0, 1, 1);
+            renderPagination("pagination", 0, 1, 1, "records");
             return;
         }
 
-        const offset = (currentPage - 1) * 15;
+        if (!currentSearch && !currentCategory) {
+            sampleRecord = result.records[0];
+        } else if (!sampleRecord) {
+            sampleRecord = result.records[0];
+        }
+        if (!explainValueEdited) suggestExplainValue();
+
+        const offset = (currentPage - 1) * RECORDS_LIMIT;
         result.records.forEach((record, i) => {
             const shortHash = record.content_hash ? record.content_hash.substring(0, 8) + "…" : "—";
             const row = document.createElement("tr");
@@ -189,80 +284,127 @@ async function loadRecords() {
                 <td>${fmtDate(record.created_at)}</td>
                 <td>
                     <div class="action-cell">
-                        <button class="view-btn"   onclick="openViewModal('${record.id}')" title="Read Single Document">View</button>
-                        <button class="edit-btn"   onclick="openEditModal('${record.id}')" title="Update Document">Edit</button>
-                        <button class="delete-btn" onclick="openDeleteModal('${record.id}')" title="Delete Document">Delete</button>
+                        <button type="button" class="view-btn"   data-action="view"   data-id="${esc(record.id)}" title="Read Single Document">View</button>
+                        <button type="button" class="edit-btn"   data-action="edit"   data-id="${esc(record.id)}" title="Update Document">Edit</button>
+                        <button type="button" class="delete-btn" data-action="delete" data-id="${esc(record.id)}" title="Delete Document">Delete</button>
                     </div>
                 </td>
             `;
             tbody.appendChild(row);
         });
 
-        renderPagination(result.total, result.page, result.pages);
-
+        renderPagination("pagination", result.total, result.page, result.pages, "records");
     } catch (err) {
         tbody.innerHTML = `<tr><td colspan="11" class="empty">Unable to load records from MongoDB.</td></tr>`;
         console.error(err);
     }
 }
 
-function renderPagination(total, page, pages) {
-    const el = document.getElementById("pagination");
+function renderPagination(containerId, total, page, pages, label) {
+    const el = document.getElementById(containerId);
     if (!el) return;
     if (pages <= 1) { el.innerHTML = ""; return; }
 
-    let html = `<span class="page-info">Page ${page} of ${pages} &nbsp;&bull;&nbsp; ${total} records</span>`;
-    if (page > 1)     html += `<button class="secondary-btn page-btn" onclick="goPage(${page - 1})">‹ Prev</button>`;
-    if (page < pages) html += `<button class="secondary-btn page-btn" onclick="goPage(${page + 1})">Next ›</button>`;
+    let html = `<span class="page-info">Page ${page} of ${pages} &nbsp;&bull;&nbsp; ${total} ${esc(label)}</span>`;
+    if (page > 1) html += `<button type="button" class="secondary-btn page-btn" data-page="${page - 1}">‹ Prev</button>`;
+    if (page < pages) html += `<button type="button" class="secondary-btn page-btn" data-page="${page + 1}">Next ›</button>`;
     el.innerHTML = html;
 }
 
-function goPage(p) {
-    currentPage = p;
-    loadRecords();
-}
-
 function applySearch() {
-    currentSearch   = document.getElementById("searchInput").value.trim();
+    currentSearch = document.getElementById("searchInput").value.trim();
     currentCategory = document.getElementById("filterCategory").value.trim();
-    currentPage     = 1;
+    currentPage = 1;
     loadRecords();
 }
 
 function clearSearch() {
-    document.getElementById("searchInput").value    = "";
+    document.getElementById("searchInput").value = "";
     document.getElementById("filterCategory").value = "";
-    currentSearch   = "";
+    currentSearch = "";
     currentCategory = "";
-    currentPage     = 1;
+    currentPage = 1;
     loadRecords();
 }
 
 
 // ═════════════════════════════════════════════════════════════════════════
-// 5. CREATE (Add & Verify Record with SHA-256 Hashing)
+// 5. FORM VALIDATION & CREATE (Add & Verify Record with SHA-256 Hashing)
 // ═════════════════════════════════════════════════════════════════════════
+
+function validateRecordInputs(fieldIds, messageId) {
+    const fields = {
+        name: document.getElementById(fieldIds.name),
+        email: document.getElementById(fieldIds.email),
+        phone: document.getElementById(fieldIds.phone),
+        category: document.getElementById(fieldIds.category),
+        data: document.getElementById(fieldIds.data),
+    };
+
+    Object.values(fields).forEach(el => el?.classList.remove("input-error"));
+    clearInlineMessage(messageId);
+
+    const payload = {
+        name: fields.name.value.trim(),
+        email: fields.email.value.trim().toLowerCase(),
+        phone: fields.phone.value.trim(),
+        category: fields.category.value.trim(),
+        data: fields.data.value.trim(),
+    };
+
+    const errors = [];
+    const invalidEls = [];
+
+    if (payload.name.length < 2 || payload.name.length > 100) {
+        errors.push("Full Name must be 2–100 characters");
+        invalidEls.push(fields.name);
+    }
+    if (!EMAIL_REGEX.test(payload.email)) {
+        errors.push("Enter a valid Email Address");
+        invalidEls.push(fields.email);
+    }
+    const digitCount = (payload.phone.match(/\d/g) || []).length;
+    if (payload.phone.length < 10 || payload.phone.length > 15 || !PHONE_REGEX.test(payload.phone) || digitCount < 7) {
+        errors.push("Phone must be 10–15 characters using valid digits/symbols (+, -, spaces)");
+        invalidEls.push(fields.phone);
+    }
+    if (payload.category.length < 2 || payload.category.length > 50) {
+        errors.push("Category must be 2–50 characters");
+        invalidEls.push(fields.category);
+    }
+    if (payload.data.length < 1) {
+        errors.push("Data Content cannot be empty");
+        invalidEls.push(fields.data);
+    }
+
+    if (errors.length > 0) {
+        invalidEls.forEach(el => el?.classList.add("input-error"));
+        invalidEls[0]?.focus();
+        showInlineMessage(messageId, errors.join(" • "), "error");
+        return null;
+    }
+
+    return payload;
+}
 
 async function addRecord(event) {
     event.preventDefault();
 
-    const btn = document.getElementById("addSubmitBtn");
-    const payload = {
-        name:     document.getElementById("name").value.trim(),
-        email:    document.getElementById("email").value.trim(),
-        phone:    document.getElementById("phone").value.trim(),
-        category: document.getElementById("category").value.trim(),
-        data:     document.getElementById("data").value.trim(),
-    };
+    const payload = validateRecordInputs(
+        { name: "name", email: "email", phone: "phone", category: "category", data: "data" },
+        "createMessage"
+    );
+    if (!payload) return;
 
-    btn.disabled    = true;
+    const btn = document.getElementById("addSubmitBtn");
+    btn.disabled = true;
     btn.textContent = "Verifying & Hashing…";
 
     try {
         const res = await fetch(`${API}/records/add`, {
-            method:  "POST",
+            method: "POST",
             headers: { "Content-Type": "application/json" },
-            body:    JSON.stringify(payload),
+            body: JSON.stringify(payload),
         });
         const result = await res.json();
 
@@ -270,6 +412,7 @@ async function addRecord(event) {
             if (result.status === "success") {
                 toast(`Unique record stored! SHA-256: ${result.content_hash.substring(0, 10)}… (${result.size_bytes} bytes)`, "success");
                 event.target.reset();
+                clearInlineMessage("createMessage");
             } else if (result.status === "rejected") {
                 let msg = result.message;
                 if (result.duplicate_fields?.length) {
@@ -279,17 +422,19 @@ async function addRecord(event) {
                     msg += ` [Prevented ${result.bytes_saved} bytes of duplicate cloud storage]`;
                 }
                 toast(msg, "error");
+                showInlineMessage("createMessage", msg, "error");
             }
         } else {
-            toast(extractError(result), "error");
+            const errMsg = extractError(result);
+            toast(errMsg, "error");
+            showInlineMessage("createMessage", errMsg, "error");
         }
 
         await loadDashboard();
-
     } catch {
         toast("Unable to connect to CloudDataGuard API.", "error");
     } finally {
-        btn.disabled    = false;
+        btn.disabled = false;
         btn.textContent = "✔ Submit & Verify Record (Create)";
     }
 }
@@ -301,7 +446,7 @@ async function addRecord(event) {
 
 async function openViewModal(id) {
     const modal = document.getElementById("viewModal");
-    const body  = document.getElementById("viewModalBody");
+    const body = document.getElementById("viewModalBody");
     body.innerHTML = `<p class="loading-text"><span class="spinner"></span> Loading document from MongoDB…</p>`;
     modal.classList.add("active");
     document.body.style.overflow = "hidden";
@@ -364,7 +509,7 @@ async function openViewModal(id) {
             </div>
         `;
     } catch {
-        body.innerHTML = `<p style="color:#b91c1c;padding:20px;">Failed to load record details from MongoDB.</p>`;
+        body.innerHTML = `<p class="delete-warning-note" style="padding:20px;">Failed to load record details from MongoDB.</p>`;
     }
 }
 
@@ -380,7 +525,10 @@ function closeViewModal() {
 
 async function openEditModal(id) {
     const modal = document.getElementById("editModal");
-    clearEditMessage();
+    clearInlineMessage("editMessage");
+    ["editName", "editEmail", "editPhone", "editCategory", "editData"].forEach(fid => {
+        document.getElementById(fid)?.classList.remove("input-error");
+    });
 
     try {
         const res = await fetch(`${API}/records/${id}`);
@@ -388,16 +536,15 @@ async function openEditModal(id) {
         const r = await res.json();
 
         document.getElementById("editRecordId").value = r.id;
-        document.getElementById("editName").value     = r.name;
-        document.getElementById("editEmail").value    = r.email;
-        document.getElementById("editPhone").value    = r.phone;
+        document.getElementById("editName").value = r.name;
+        document.getElementById("editEmail").value = r.email;
+        document.getElementById("editPhone").value = r.phone;
         document.getElementById("editCategory").value = r.category;
-        document.getElementById("editData").value     = r.data;
+        document.getElementById("editData").value = r.data;
 
         modal.classList.add("active");
         document.body.style.overflow = "hidden";
         document.getElementById("editName").focus();
-
     } catch {
         toast("Unable to load document for editing.", "error");
     }
@@ -411,25 +558,22 @@ function closeEditModal() {
 async function submitEditRecord(event) {
     event.preventDefault();
 
-    const id  = document.getElementById("editRecordId").value;
+    const payload = validateRecordInputs(
+        { name: "editName", email: "editEmail", phone: "editPhone", category: "editCategory", data: "editData" },
+        "editMessage"
+    );
+    if (!payload) return;
+
+    const id = document.getElementById("editRecordId").value;
     const btn = document.getElementById("editSubmitBtn");
-
-    const payload = {
-        name:     document.getElementById("editName").value.trim(),
-        email:    document.getElementById("editEmail").value.trim(),
-        phone:    document.getElementById("editPhone").value.trim(),
-        category: document.getElementById("editCategory").value.trim(),
-        data:     document.getElementById("editData").value.trim(),
-    };
-
-    btn.disabled    = true;
+    btn.disabled = true;
     btn.textContent = "Updating in MongoDB…";
 
     try {
         const res = await fetch(`${API}/records/${id}`, {
-            method:  "PUT",
+            method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body:    JSON.stringify(payload),
+            body: JSON.stringify(payload),
         });
         const result = await res.json();
 
@@ -443,29 +587,33 @@ async function submitEditRecord(event) {
                 if (result.duplicate_fields?.length) {
                     msg += " Duplicate: " + result.duplicate_fields.join(", ");
                 }
-                showEditMessage(msg, "error");
+                showInlineMessage("editMessage", msg, "error");
+                await loadStatistics();
+                await loadDuplicateLogs();
             }
         } else {
-            showEditMessage(extractError(result), "error");
+            showInlineMessage("editMessage", extractError(result), "error");
         }
-
     } catch {
-        showEditMessage("Unable to connect to CloudDataGuard API.", "error");
+        showInlineMessage("editMessage", "Unable to connect to CloudDataGuard API.", "error");
     } finally {
-        btn.disabled    = false;
+        btn.disabled = false;
         btn.textContent = "💾 Save Changes (Update)";
     }
 }
 
-function showEditMessage(msg, type) {
-    const el = document.getElementById("editMessage");
+function showInlineMessage(elementId, msg, type) {
+    const el = document.getElementById(elementId);
+    if (!el) return;
     el.textContent = msg;
-    el.className   = `inline-message ${type}`;
+    el.className = `inline-message ${type}`;
 }
-function clearEditMessage() {
-    const el = document.getElementById("editMessage");
+
+function clearInlineMessage(elementId) {
+    const el = document.getElementById(elementId);
+    if (!el) return;
     el.textContent = "";
-    el.className   = "inline-message";
+    el.className = "inline-message";
 }
 
 
@@ -489,7 +637,7 @@ async function confirmDelete() {
     if (!pendingDeleteId) return;
 
     const btn = document.getElementById("confirmDeleteBtn");
-    btn.disabled    = true;
+    btn.disabled = true;
     btn.textContent = "Deleting…";
 
     try {
@@ -504,14 +652,19 @@ async function confirmDelete() {
         } else {
             toast(result.detail || "Unable to delete record.", "error");
         }
-
     } catch {
         closeDeleteModal();
         toast("Unable to connect to CloudDataGuard API.", "error");
     } finally {
-        btn.disabled    = false;
+        btn.disabled = false;
         btn.textContent = "Permanently Delete";
     }
+}
+
+function closeModalById(id) {
+    if (id === "viewModal") closeViewModal();
+    else if (id === "editModal") closeEditModal();
+    else if (id === "deleteModal") closeDeleteModal();
 }
 
 function closeAllModals() {
@@ -529,13 +682,8 @@ function switchTab(tabId) {
     document.querySelectorAll(".tab-pane").forEach(el => el.classList.remove("active"));
     document.querySelectorAll(".tab-btn").forEach(el => el.classList.remove("active"));
 
-    const targetPane = document.getElementById(tabId);
-    if (targetPane) targetPane.classList.add("active");
-
-    const activeBtn = Array.from(document.querySelectorAll(".tab-btn")).find(btn =>
-        btn.getAttribute("onclick").includes(tabId)
-    );
-    if (activeBtn) activeBtn.classList.add("active");
+    document.getElementById(tabId)?.classList.add("active");
+    document.querySelector(`.tab-btn[data-tab="${tabId}"]`)?.classList.add("active");
 
     if (tabId === "tabIndexes") loadIndexes();
     if (tabId === "tabDuplicates") loadDuplicateLogs();
@@ -547,7 +695,7 @@ async function loadIndexes() {
 
     try {
         const res = await fetch(`${API}/records/indexes`);
-        if (!res.ok) return;
+        if (!res.ok) throw new Error("Failed to fetch indexes");
         const data = await res.json();
 
         container.innerHTML = `
@@ -556,8 +704,8 @@ async function loadIndexes() {
                 <div class="index-cards">
                     ${data.records_collection_indexes.map(idx => `
                         <div class="index-card">
-                            <div class="index-name">${idx.name}</div>
-                            <div class="index-keys">Key: <code>${JSON.stringify(idx.key)}</code></div>
+                            <div class="index-name">${esc(idx.name)}</div>
+                            <div class="index-keys">Key: <code>${esc(JSON.stringify(idx.key))}</code></div>
                             <div class="index-badge ${idx.unique ? 'unique' : 'standard'}">
                                 ${idx.unique ? '★ UNIQUE CONSTRAINT' : 'STANDARD INDEX'}
                             </div>
@@ -570,15 +718,15 @@ async function loadIndexes() {
                 <div class="index-cards">
                     ${data.duplicate_logs_indexes.map(idx => `
                         <div class="index-card">
-                            <div class="index-name">${idx.name}</div>
-                            <div class="index-keys">Key: <code>${JSON.stringify(idx.key)}</code></div>
+                            <div class="index-name">${esc(idx.name)}</div>
+                            <div class="index-keys">Key: <code>${esc(JSON.stringify(idx.key))}</code></div>
                             <div class="index-badge standard">STANDARD INDEX</div>
                         </div>
                     `).join("")}
                 </div>
             </div>
         `;
-    } catch (err) {
+    } catch {
         container.innerHTML = `<p class="empty">Unable to inspect indexes.</p>`;
     }
 }
@@ -588,18 +736,24 @@ async function loadDuplicateLogs() {
     if (!tbody) return;
 
     try {
-        const res = await fetch(`${API}/records/logs/duplicates?limit=10`);
-        if (!res.ok) return;
+        const params = new URLSearchParams({
+            page: currentDupPage,
+            limit: DUP_LOGS_LIMIT,
+        });
+        const res = await fetch(`${API}/records/logs/duplicates?${params}`);
+        if (!res.ok) throw new Error("Failed to fetch duplicate logs");
         const data = await res.json();
 
         if (data.logs.length === 0) {
             tbody.innerHTML = `<tr><td colspan="7" class="empty">No duplicate attempts recorded yet. Try submitting identical data!</td></tr>`;
+            renderPagination("duplicateLogsPagination", 0, 1, 1, "logs");
             return;
         }
 
+        const offset = (currentDupPage - 1) * DUP_LOGS_LIMIT;
         tbody.innerHTML = data.logs.map((log, i) => `
             <tr>
-                <td>${i + 1}</td>
+                <td>${offset + i + 1}</td>
                 <td>${esc(log.email)}</td>
                 <td>${esc(log.phone)}</td>
                 <td><code class="hash-badge">${log.content_hash ? log.content_hash.substring(0, 8) + '…' : '—'}</code></td>
@@ -608,6 +762,9 @@ async function loadDuplicateLogs() {
                 <td>${fmtDate(log.detected_at)}</td>
             </tr>
         `).join("");
+
+        const pages = data.pages || Math.max(1, Math.ceil((data.total || 0) / DUP_LOGS_LIMIT));
+        renderPagination("duplicateLogsPagination", data.total, data.page, pages, "logs");
     } catch {
         tbody.innerHTML = `<tr><td colspan="7" class="empty">Failed to load audit logs.</td></tr>`;
     }
@@ -616,12 +773,17 @@ async function loadDuplicateLogs() {
 function suggestExplainValue() {
     const field = document.getElementById("explainField").value;
     const input = document.getElementById("explainValue");
+    if (!input) return;
 
-    if (field === "email") input.value = "alice@example.com";
-    else if (field === "phone") input.value = "9876543210";
-    else if (field === "category") input.value = "Student";
-    else if (field === "name") input.value = "Alice Smith";
-    else if (field === "content_hash") input.value = "ca455d6f99a39a68d68c08b17a2db495f219cb7159cb16a04d6347d8da2539f9";
+    const fallbacks = {
+        email: "alice@example.com",
+        phone: "9876543210",
+        category: "Student",
+        name: "Alice Smith",
+        content_hash: "ca455d6f99a39a68d68c08b17a2db495f219cb7159cb16a04d6347d8da2539f9",
+    };
+
+    input.value = (sampleRecord && sampleRecord[field]) ? sampleRecord[field] : (fallbacks[field] || "");
 }
 
 async function runExplain() {
@@ -673,19 +835,23 @@ async function runExplain() {
                 </div>
             </div>
         `;
-    } catch (err) {
-        resultBox.innerHTML = `<p style="color:#b91c1c;">Explain execution failed. Ensure backend is running.</p>`;
+    } catch {
+        resultBox.innerHTML = `<p class="delete-warning-note">Explain execution failed. Ensure backend is running.</p>`;
     }
 }
 
 function fillSampleData() {
     const demoCategories = ["Computer Science", "Cloud Architecture", "NoSQL Databases", "Cybersecurity", "Data Engineering"];
     const rand = Math.floor(Math.random() * 900) + 100;
-    document.getElementById("name").value     = `Student Candidate ${rand}`;
-    document.getElementById("email").value    = `candidate.${rand}@university.edu`;
-    document.getElementById("phone").value    = `9876543${rand}`;
+    document.getElementById("name").value = `Student Candidate ${rand}`;
+    document.getElementById("email").value = `candidate.${rand}@university.edu`;
+    document.getElementById("phone").value = `9876543${rand}`;
     document.getElementById("category").value = demoCategories[rand % demoCategories.length];
-    document.getElementById("data").value     = `Confidential research paper abstract #${rand}: Distributed transactions and indexing in Intelligent NoSQL databases.`;
+    document.getElementById("data").value = `Confidential research paper abstract #${rand}: Distributed transactions and indexing in Intelligent NoSQL databases.`;
+    ["name", "email", "phone", "category", "data"].forEach(id => {
+        document.getElementById(id)?.classList.remove("input-error");
+    });
+    clearInlineMessage("createMessage");
     toast("Demo sample data filled into form!", "info");
 }
 
@@ -715,11 +881,11 @@ function toast(message, type = "info") {
 function esc(value) {
     if (value == null) return "";
     return String(value)
-        .replace(/&/g,  "&amp;")
-        .replace(/</g,  "&lt;")
-        .replace(/>/g,  "&gt;")
-        .replace(/"/g,  "&quot;")
-        .replace(/'/g,  "&#039;");
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
 }
 
 function fmtDate(dateStr) {
@@ -738,7 +904,11 @@ function formatBytes(bytes) {
 
 function extractError(result) {
     if (!result.detail) return "An error occurred.";
-    if (Array.isArray(result.detail))
-        return result.detail.map(e => e.msg).join(", ");
+    if (Array.isArray(result.detail)) {
+        return result.detail.map(e => {
+            const field = Array.isArray(e.loc) ? e.loc.slice(1).join(".") : "";
+            return field ? `${field}: ${e.msg}` : e.msg;
+        }).join(", ");
+    }
     return result.detail;
 }

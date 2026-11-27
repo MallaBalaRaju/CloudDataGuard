@@ -1,9 +1,8 @@
 import os
 import logging
 import hashlib
-from datetime import datetime, timezone
 from dotenv import load_dotenv
-from pymongo import MongoClient, ASCENDING
+from pymongo import MongoClient
 
 load_dotenv()
 
@@ -32,6 +31,19 @@ records_collection = db["records"]
 duplicate_logs_collection = db["duplicate_logs"]
 
 
+def compute_content_hash(text: str) -> str:
+    """
+    Computes SHA-256 cryptographic checksum of normalized data content
+    for data redundancy identification.
+    """
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def compute_size_bytes(text: str) -> int:
+    """Calculates normalized data size in UTF-8 bytes."""
+    return len(text.strip().encode("utf-8"))
+
+
 def setup_indexes():
     """
     Creates necessary MongoDB indexes for query performance and data integrity:
@@ -47,7 +59,7 @@ def setup_indexes():
         records_collection.create_index("content_hash", unique=True)
         records_collection.create_index("category")
         records_collection.create_index("created_at")
-        
+
         duplicate_logs_collection.create_index("detected_at")
         duplicate_logs_collection.create_index("content_hash")
     except Exception as e:
@@ -101,13 +113,15 @@ def setup_schema_validation():
         }
     }
     try:
+        if "records" not in db.list_collection_names():
+            db.create_collection("records")
         db.command({
             "collMod": "records",
             "validator": schema,
             "validationLevel": "moderate"
         })
     except Exception as e:
-        logger.debug("Schema validator setup note: %s", e)
+        logger.warning("Schema validator setup warning: %s", e)
 
 
 def migrate_legacy_records():
@@ -122,8 +136,8 @@ def migrate_legacy_records():
         ]})
         for r in cursor:
             data_text = r.get("data", "")
-            chash = hashlib.sha256(data_text.strip().encode("utf-8")).hexdigest()
-            csize = len(data_text.encode("utf-8"))
+            chash = compute_content_hash(data_text)
+            csize = compute_size_bytes(data_text)
             records_collection.update_one(
                 {"_id": r["_id"]},
                 {"$set": {

@@ -1,6 +1,6 @@
-import hashlib
+import re
 from datetime import datetime, timezone
-from typing import Optional, List
+from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pymongo.errors import DuplicateKeyError
@@ -8,7 +8,9 @@ from bson import ObjectId
 
 from backend.app.database import (
     records_collection,
-    duplicate_logs_collection
+    duplicate_logs_collection,
+    compute_content_hash,
+    compute_size_bytes,
 )
 from backend.app.schemas import RecordCreate, RecordUpdate
 
@@ -19,20 +21,28 @@ router = APIRouter(
 
 
 # ─────────────────────────────────────────────────────────
-# HELPER FUNCTIONS (SHA-256 Hashing, Sizing & Serialization)
+# HELPER FUNCTIONS (Serialization & Duplicate Logging)
 # ─────────────────────────────────────────────────────────
 
-def compute_content_hash(text: str) -> str:
-    """
-    Computes SHA-256 cryptographic checksum of data content
-    for data redundancy identification.
-    """
-    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
-
-
-def compute_size_bytes(text: str) -> int:
-    """Calculates data size in bytes."""
-    return len(text.encode("utf-8"))
+def _log_duplicate(
+    email: str,
+    phone: str,
+    content_hash: str,
+    category: str,
+    dup_fields: list[str],
+    size_bytes: int,
+) -> None:
+    """Persists an audit entry when redundant data ingestion is blocked."""
+    duplicate_logs_collection.insert_one({
+        "email":            email,
+        "phone":            phone,
+        "content_hash":     content_hash,
+        "category":         category,
+        "duplicate_fields": dup_fields,
+        "size_bytes":       size_bytes,
+        "bytes_saved":      size_bytes,
+        "detected_at":      datetime.now(timezone.utc),
+    })
 
 
 def _serialize(record: dict) -> dict:
@@ -94,17 +104,14 @@ def add_record(record: RecordCreate):
             dup_fields.append("content_hash (identical data payload)")
 
         # Log redundancy removal event
-        duplicate_log = {
-            "email":            email,
-            "phone":            phone,
-            "content_hash":     content_hash,
-            "category":         record.category.strip(),
-            "duplicate_fields": dup_fields,
-            "size_bytes":       size_bytes,
-            "bytes_saved":      size_bytes,
-            "detected_at":      datetime.now(timezone.utc),
-        }
-        duplicate_logs_collection.insert_one(duplicate_log)
+        _log_duplicate(
+            email=email,
+            phone=phone,
+            content_hash=content_hash,
+            category=record.category.strip(),
+            dup_fields=dup_fields,
+            size_bytes=size_bytes,
+        )
 
         return {
             "status":           "rejected",
@@ -134,9 +141,19 @@ def add_record(record: RecordCreate):
     try:
         result = records_collection.insert_one(new_record)
     except DuplicateKeyError:
+        _log_duplicate(
+            email=email,
+            phone=phone,
+            content_hash=content_hash,
+            category=record.category.strip(),
+            dup_fields=["unique_index_constraint"],
+            size_bytes=size_bytes,
+        )
         return {
-            "status":  "rejected",
-            "message": "Redundant data detected via database unique index constraint. Record not added."
+            "status":           "rejected",
+            "message":          "Redundant data detected via database unique index constraint. Record not added.",
+            "duplicate_fields": ["unique_index_constraint"],
+            "bytes_saved":      size_bytes,
         }
 
     return {
@@ -167,17 +184,21 @@ def get_records(
     query: dict = {}
 
     if search:
-        search_regex = {"$regex": search, "$options": "i"}
-        query["$or"] = [
-            {"name": search_regex},
-            {"email": search_regex},
-            {"phone": search_regex},
-            {"category": search_regex},
-            {"content_hash": search_regex}
-        ]
+        safe_search = re.escape(search.strip())
+        if safe_search:
+            search_regex = {"$regex": safe_search, "$options": "i"}
+            query["$or"] = [
+                {"name": search_regex},
+                {"email": search_regex},
+                {"phone": search_regex},
+                {"category": search_regex},
+                {"content_hash": search_regex}
+            ]
 
     if category:
-        query["category"] = {"$regex": f"^{category}$", "$options": "i"}
+        safe_category = re.escape(category.strip())
+        if safe_category:
+            query["category"] = {"$regex": f"^{safe_category}$", "$options": "i"}
 
     total = records_collection.count_documents(query)
     skip = (page - 1) * limit
@@ -202,29 +223,50 @@ def get_records(
 def get_statistics():
     """
     Demonstrates MongoDB Aggregation Framework:
-    Pipeline 1: Group by category to compute count, total bytes, and average size.
-    Pipeline 2: Storage savings & deduplication efficiency calculations.
+    Uses a single $facet pipeline on 'records' for summary counts, stored bytes,
+    and per-category breakdown, plus an aggregation on 'duplicate_logs' for savings.
     """
-    total_records = records_collection.count_documents({})
-    verified_records = records_collection.count_documents({"status": "verified"})
-    duplicates_detected = duplicate_logs_collection.count_documents({})
-
-    # 1. Aggregation Pipeline: Category breakdown & storage metrics
-    category_pipeline = [
+    records_facet = list(records_collection.aggregate([
         {
-            "$group": {
-                "_id": "$category",
-                "count": {"$sum": 1},
-                "total_bytes": {"$sum": "$size_bytes"},
-                "avg_bytes": {"$avg": "$size_bytes"},
-                "latest_record": {"$max": "$created_at"}
+            "$facet": {
+                "summary": [
+                    {
+                        "$group": {
+                            "_id": None,
+                            "total_records": {"$sum": 1},
+                            "verified_records": {
+                                "$sum": {"$cond": [{"$eq": ["$status", "verified"]}, 1, 0]}
+                            },
+                            "total_stored_bytes": {"$sum": "$size_bytes"}
+                        }
+                    }
+                ],
+                "categories": [
+                    {
+                        "$group": {
+                            "_id": "$category",
+                            "count": {"$sum": 1},
+                            "total_bytes": {"$sum": "$size_bytes"},
+                            "avg_bytes": {"$avg": "$size_bytes"},
+                            "latest_record": {"$max": "$created_at"}
+                        }
+                    },
+                    {"$sort": {"count": -1}}
+                ]
             }
-        },
-        {"$sort": {"count": -1}}
-    ]
+        }
+    ]))
+
+    facet_doc = records_facet[0] if records_facet else {}
+    summary_list = facet_doc.get("summary") or []
+    summary = summary_list[0] if summary_list else {}
+
+    total_records = int(summary.get("total_records") or 0)
+    verified_records = int(summary.get("verified_records") or 0)
+    total_stored_bytes = int(summary.get("total_stored_bytes") or 0)
 
     categories = []
-    for doc in records_collection.aggregate(category_pipeline):
+    for doc in facet_doc.get("categories") or []:
         latest = doc.get("latest_record")
         categories.append({
             "category":      doc["_id"] or "Uncategorized",
@@ -234,29 +276,18 @@ def get_statistics():
             "latest_record": latest.isoformat() if isinstance(latest, datetime) else None
         })
 
-    # 2. Aggregation Pipeline: Calculate actual storage consumed
-    storage_pipeline = [
+    dup_res = list(duplicate_logs_collection.aggregate([
         {
             "$group": {
                 "_id": None,
-                "total_stored_bytes": {"$sum": "$size_bytes"}
-            }
-        }
-    ]
-    storage_res = list(records_collection.aggregate(storage_pipeline))
-    total_stored_bytes = int(storage_res[0]["total_stored_bytes"]) if storage_res else 0
-
-    # 3. Aggregation Pipeline: Calculate redundant bytes prevented from cloud storage
-    savings_pipeline = [
-        {
-            "$group": {
-                "_id": None,
+                "duplicates_detected": {"$sum": 1},
                 "total_saved_bytes": {"$sum": "$bytes_saved"}
             }
         }
-    ]
-    savings_res = list(duplicate_logs_collection.aggregate(savings_pipeline))
-    total_saved_bytes = int(savings_res[0]["total_saved_bytes"]) if savings_res else 0
+    ]))
+    dup_summary = dup_res[0] if dup_res else {}
+    duplicates_detected = int(dup_summary.get("duplicates_detected") or 0)
+    total_saved_bytes = int(dup_summary.get("total_saved_bytes") or 0)
 
     # Deduplication efficiency percentage
     total_attempts = total_records + duplicates_detected
@@ -318,11 +349,13 @@ def get_indexes():
 
 @router.get("/explain", summary="Demonstrate MongoDB query execution plan via explain()")
 def explain_query(
-    field: str = Query("email", description="Field to query: email, phone, content_hash, category, or name"),
+    field: Literal["email", "phone", "content_hash", "category", "name"] = Query(
+        "email", description="Field to query: email, phone, content_hash, category, or name"
+    ),
     value: str = Query("alice@example.com", description="Value to match")
 ):
     """
-    Runs MongoDB `.explain('executionStats')` on a query to demonstrate
+    Runs MongoDB `.explain()` on a query to demonstrate
     Index Scan (IXSCAN) vs Collection Scan (COLLSCAN) performance for academic evaluation.
     """
     query = {field: value}
@@ -336,11 +369,11 @@ def explain_query(
         query_planner = explanation.get("queryPlanner", {})
         winning_plan = query_planner.get("winningPlan", {})
         
-        # Check if IXSCAN or COLLSCAN
+        # Check if IXSCAN / EXPRESS_IXSCAN or COLLSCAN
         def find_stage_and_index(plan):
             stage = plan.get("stage", "UNKNOWN")
             index_name = plan.get("indexName")
-            if "IXSCAN" in stage and index_name:
+            if "IXSCAN" in stage:
                 return stage, index_name
             if "inputStage" in plan:
                 sub_stage, sub_index = find_stage_and_index(plan["inputStage"])
@@ -355,18 +388,19 @@ def explain_query(
 
         stage, index_name = find_stage_and_index(winning_plan)
         is_index = ("IXSCAN" in stage) or (bool(index_name))
+        display_index = index_name or (f"{field}_1 ({stage})" if is_index else "None (Full Collection Scan)")
 
         return {
             "query":                 query,
             "execution_stage":       stage,
-            "index_used":            index_name or "None (Full Collection Scan)",
+            "index_used":            display_index,
             "is_index_used":         is_index,
             "execution_time_millis": exec_stats.get("executionTimeMillis", 0),
             "total_keys_examined":   exec_stats.get("totalKeysExamined", 0),
             "total_docs_examined":   exec_stats.get("totalDocsExamined", 0),
             "n_returned":            exec_stats.get("nReturned", 0),
             "summary": (
-                f"Query on '{field}' used Index '{index_name}' ({stage}) in {exec_stats.get('executionTimeMillis', 0)}ms."
+                f"Query on '{field}' used Index '{display_index}' ({stage}) in {exec_stats.get('executionTimeMillis', 0)}ms."
                 if is_index else
                 f"Query on '{field}' performed a COLLSCAN (Full Collection Scan) across {exec_stats.get('totalDocsExamined', 0)} documents."
             )
@@ -472,10 +506,21 @@ def update_record(record_id: str, updates: RecordUpdate):
             if conflict.get("content_hash") == update_data.get("content_hash"):
                 dup_fields.append("content_hash")
 
+            attempted_size = int(update_data.get("size_bytes", existing.get("size_bytes", 0)))
+            _log_duplicate(
+                email=update_data.get("email", existing.get("email", "")),
+                phone=update_data.get("phone", existing.get("phone", "")),
+                content_hash=update_data.get("content_hash", existing.get("content_hash", "")),
+                category=update_data.get("category", existing.get("category", "")),
+                dup_fields=dup_fields,
+                size_bytes=attempted_size,
+            )
+
             return {
                 "status":           "rejected",
                 "message":          "Update rejected — duplicate data detected in existing record.",
-                "duplicate_fields": dup_fields
+                "duplicate_fields": dup_fields,
+                "bytes_saved":      attempted_size,
             }
 
     try:
@@ -484,9 +529,20 @@ def update_record(record_id: str, updates: RecordUpdate):
             {"$set": update_data}
         )
     except DuplicateKeyError:
+        attempted_size = int(update_data.get("size_bytes", existing.get("size_bytes", 0)))
+        _log_duplicate(
+            email=update_data.get("email", existing.get("email", "")),
+            phone=update_data.get("phone", existing.get("phone", "")),
+            content_hash=update_data.get("content_hash", existing.get("content_hash", "")),
+            category=update_data.get("category", existing.get("category", "")),
+            dup_fields=["unique_index_constraint"],
+            size_bytes=attempted_size,
+        )
         return {
-            "status":  "rejected",
-            "message": "Update rejected — duplicate key constraint violation."
+            "status":           "rejected",
+            "message":          "Update rejected — duplicate key constraint violation.",
+            "duplicate_fields": ["unique_index_constraint"],
+            "bytes_saved":      attempted_size,
         }
 
     return {
@@ -559,5 +615,6 @@ def get_duplicate_logs(
         "total": total,
         "page":  page,
         "limit": limit,
+        "pages": (total + limit - 1) // limit if total > 0 else 1,
         "logs":  logs
     }

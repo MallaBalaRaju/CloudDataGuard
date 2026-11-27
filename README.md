@@ -134,12 +134,12 @@ Get-Service -Name "MongoDB"
 
 ### 3. Install Dependencies
 ```powershell
-cd d:\codealpa\CloudDataGuard
+cd c:\Btech\Nosql\project\CloudDataGuard
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 ### 4. Configuration (`.env`)
-The `.env` file at the root contains the database configuration:
+Copy `.env.example` to `.env` at the project root:
 ```env
 MONGODB_URI=mongodb://127.0.0.1:27017
 DATABASE_NAME=cloud_data_guard
@@ -148,7 +148,7 @@ DATABASE_NAME=cloud_data_guard
 ### 5. Start the Application
 Run the FastAPI development server:
 ```powershell
-cd d:\codealpa\CloudDataGuard
+cd c:\Btech\Nosql\project\CloudDataGuard
 .\venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
@@ -159,30 +159,33 @@ cd d:\codealpa\CloudDataGuard
 
 ## 🧪 Running Automated Tests
 
-A comprehensive test suite of 13 automated tests is included in `tests/test_crud_and_nosql.py`.
+An automated test suite running against an isolated `cloud_data_guard_test` database is included in `tests/test_crud_and_nosql.py`.
 
 Run the test suite using `pytest`:
 ```powershell
-cd d:\codealpa\CloudDataGuard
+cd c:\Btech\Nosql\project\CloudDataGuard
 .\venv\Scripts\pytest.exe -v tests/test_crud_and_nosql.py
 ```
 
 ### Verified Test Suite Results:
 ```text
-tests/test_crud_and_nosql.py::test_1_database_connection PASSED          [  7%]
-tests/test_crud_and_nosql.py::test_2_create_record_with_sha256_hash PASSED [ 15%]
-tests/test_crud_and_nosql.py::test_3_read_all_records PASSED             [ 23%]
-tests/test_crud_and_nosql.py::test_4_read_single_record PASSED           [ 30%]
-tests/test_crud_and_nosql.py::test_5_update_record PASSED                [ 38%]
-tests/test_crud_and_nosql.py::test_6_duplicate_detection_by_email PASSED [ 46%]
-tests/test_crud_and_nosql.py::test_7_duplicate_detection_by_content_hash PASSED [ 53%]
-tests/test_crud_and_nosql.py::test_8_validation_errors PASSED            [ 61%]
-tests/test_crud_and_nosql.py::test_9_invalid_and_nonexistent_ids PASSED  [ 69%]
-tests/test_crud_and_nosql.py::test_10_aggregation_framework PASSED       [ 76%]
-tests/test_crud_and_nosql.py::test_11_indexes_inspection PASSED          [ 84%]
-tests/test_crud_and_nosql.py::test_12_query_explain_plan PASSED          [ 92%]
-tests/test_crud_and_nosql.py::test_13_delete_record PASSED               [100%]
-============================== 13 passed in 1.72s ==============================
+tests/test_crud_and_nosql.py::test_1_database_connection PASSED          [  6%]
+tests/test_crud_and_nosql.py::test_2_create_record_with_sha256_hash PASSED [ 12%]
+tests/test_crud_and_nosql.py::test_3_read_all_records_and_search_filters PASSED [ 18%]
+tests/test_crud_and_nosql.py::test_4_read_single_record PASSED           [ 25%]
+tests/test_crud_and_nosql.py::test_5_update_record PASSED                [ 31%]
+tests/test_crud_and_nosql.py::test_6_duplicate_detection_by_email PASSED [ 37%]
+tests/test_crud_and_nosql.py::test_7_duplicate_detection_by_phone PASSED [ 43%]
+tests/test_crud_and_nosql.py::test_8_duplicate_detection_by_content_hash PASSED [ 50%]
+tests/test_crud_and_nosql.py::test_9_update_duplicate_rejection_and_empty_update PASSED [ 56%]
+tests/test_crud_and_nosql.py::test_10_validation_errors_and_whitespace_normalization PASSED [ 62%]
+tests/test_crud_and_nosql.py::test_11_invalid_and_nonexistent_ids PASSED [ 68%]
+tests/test_crud_and_nosql.py::test_12_aggregation_framework PASSED       [ 75%]
+tests/test_crud_and_nosql.py::test_13_indexes_inspection PASSED          [ 81%]
+tests/test_crud_and_nosql.py::test_14_query_explain_plan_and_field_allowlist PASSED [ 87%]
+tests/test_crud_and_nosql.py::test_15_duplicate_logs_pagination PASSED   [ 93%]
+tests/test_crud_and_nosql.py::test_16_delete_record PASSED               [100%]
+======================== 16 passed, 1 warning in 1.13s ========================
 ```
 
 ---

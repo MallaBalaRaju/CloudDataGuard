@@ -399,7 +399,8 @@ button:disabled {
     flex-wrap: wrap;
 }
 
-.search-bar input {
+.search-bar input,
+.search-bar select {
     flex: 1;
     min-width: 220px;
     padding: 8px 12px;
@@ -411,9 +412,22 @@ button:disabled {
     background: #f8fafc;
 }
 
-.search-bar input:focus {
+.search-bar select {
+    flex: 0 1 220px;
+    min-width: 170px;
+}
+
+.search-bar input:focus,
+.search-bar select:focus {
     border-color: #2563eb;
     background: white;
+}
+
+.form-group input.input-error,
+.form-group textarea.input-error {
+    border-color: #ef4444;
+    background: #fef2f2;
+    box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.12);
 }
 
 
@@ -876,6 +890,17 @@ tbody tr:last-child td {
 
 .inline-message.success { display: block; background: #dcfce7; color: #15803d; }
 .inline-message.error   { display: block; background: #fee2e2; color: #b91c1c; }
+
+.delete-warning-text {
+    color: #475569;
+    margin-bottom: 8px;
+}
+
+.delete-warning-note {
+    color: #b91c1c;
+    font-size: 13px;
+    font-weight: 600;
+}
 
 
 /* ── View Document Details Grid ─────────────────────── */
