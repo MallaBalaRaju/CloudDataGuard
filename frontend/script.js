@@ -1,7 +1,7 @@
 // =========================================================================
 // CloudDataGuard — Frontend JavaScript
 // System: Intelligent NoSQL Data Redundancy Removal System
-// Architecture: Full CRUD, MongoDB Aggregation, Indexes, explain() Runner
+// Architecture: Full CRUD, File Deduplication, Aggregation Charts, Export
 // =========================================================================
 
 const API = (window.location.origin && window.location.origin.startsWith("http"))
@@ -10,6 +10,7 @@ const API = (window.location.origin && window.location.origin.startsWith("http")
 
 const RECORDS_LIMIT = 15;
 const DUP_LOGS_LIMIT = 10;
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 const PHONE_REGEX = /^\+?[\d\s\-()]+$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -18,6 +19,7 @@ let currentPage = 1;
 let currentDupPage = 1;
 let currentSearch = "";
 let currentCategory = "";
+let currentInputMode = "text";
 let pendingDeleteId = null;
 let sampleRecord = null;
 let explainValueEdited = false;
@@ -53,9 +55,19 @@ function bindEvents() {
         });
     }
 
-    // Create & Refresh actions
+    // Input mode switcher (text vs file upload)
+    document.querySelectorAll(".mode-btn[data-input-mode]").forEach(btn => {
+        btn.addEventListener("click", () => setInputMode(btn.dataset.inputMode));
+    });
+
+    document.getElementById("recordFile")?.addEventListener("change", updateSelectedFileInfo);
+
+    // Create, Refresh & Export actions
     document.getElementById("fillSampleBtn")?.addEventListener("click", fillSampleData);
     document.getElementById("refreshDashboardBtn")?.addEventListener("click", loadDashboard);
+    document.getElementById("exportCsvBtn")?.addEventListener("click", () => exportRecords("csv"));
+    document.getElementById("exportJsonBtn")?.addEventListener("click", () => exportRecords("json"));
+    document.getElementById("exportAuditCsvBtn")?.addEventListener("click", exportAuditLogsCsv);
 
     // Search & Category filter
     document.getElementById("searchBtn")?.addEventListener("click", applySearch);
@@ -127,6 +139,30 @@ function bindPaginationHandler(containerId, onPageChange) {
     });
 }
 
+function setInputMode(mode) {
+    currentInputMode = mode === "file" ? "file" : "text";
+    document.querySelectorAll(".mode-btn[data-input-mode]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.inputMode === currentInputMode);
+    });
+    document.getElementById("textPayloadGroup")?.classList.toggle("hidden", currentInputMode !== "text");
+    document.getElementById("fileUploadGroup")?.classList.toggle("hidden", currentInputMode !== "file");
+    document.getElementById("data")?.classList.remove("input-error");
+    document.querySelector(".file-drop-box")?.classList.remove("input-error");
+    clearInlineMessage("createMessage");
+}
+
+function updateSelectedFileInfo() {
+    const fileInput = document.getElementById("recordFile");
+    const infoEl = document.getElementById("selectedFileInfo");
+    const dropBox = document.querySelector(".file-drop-box");
+    dropBox?.classList.remove("input-error");
+    clearInlineMessage("createMessage");
+
+    const file = fileInput?.files?.[0];
+    if (!infoEl) return;
+    infoEl.textContent = file ? `${file.name} (${formatBytes(file.size)})` : "No file selected";
+}
+
 
 // ═════════════════════════════════════════════════════════════════════════
 // 1. DATABASE CONNECTIVITY
@@ -167,7 +203,7 @@ async function loadDashboard() {
 
 
 // ═════════════════════════════════════════════════════════════════════════
-// 3. AGGREGATION STATISTICS (Total, Verified, Duplicates, Bytes, Ratio)
+// 3. AGGREGATION STATISTICS & VISUAL CHARTS
 // ═════════════════════════════════════════════════════════════════════════
 
 async function loadStatistics() {
@@ -188,8 +224,59 @@ async function loadStatistics() {
         const categories = stats.categories || [];
         renderCategoryTable(categories);
         populateCategoryFilter(categories);
+        renderStorageCharts(sm, categories);
     } catch (err) {
         console.error("Stats load error:", err);
+    }
+}
+
+function renderStorageCharts(sm, categories) {
+    const storageEl = document.getElementById("storageChartContainer");
+    if (storageEl) {
+        const stored = Number(sm.total_stored_bytes || 0);
+        const saved = Number(sm.total_redundant_bytes_saved || 0);
+        const totalFootprint = stored + saved;
+
+        if (totalFootprint === 0) {
+            storageEl.innerHTML = `<p class="empty">No stored or blocked bytes yet.</p>`;
+        } else {
+            const storedPct = ((stored / totalFootprint) * 100).toFixed(1);
+            const savedPct = ((saved / totalFootprint) * 100).toFixed(1);
+            storageEl.innerHTML = `
+                <div class="stacked-bar" aria-label="Storage distribution">
+                    <div class="stacked-segment stored" style="width:${storedPct}%" title="Active Stored: ${formatBytes(stored)} (${storedPct}%)"></div>
+                    <div class="stacked-segment saved" style="width:${savedPct}%" title="Storage Saved: ${formatBytes(saved)} (${savedPct}%)"></div>
+                </div>
+                <div class="chart-legend">
+                    <span class="legend-item"><i class="legend-dot stored"></i>Active Stored: <strong>${formatBytes(stored)}</strong> (${storedPct}%)</span>
+                    <span class="legend-item"><i class="legend-dot saved"></i>Storage Saved: <strong>${formatBytes(saved)}</strong> (${savedPct}%)</span>
+                </div>
+            `;
+        }
+    }
+
+    const catEl = document.getElementById("categoryChartContainer");
+    if (catEl) {
+        if (!categories.length) {
+            catEl.innerHTML = `<p class="empty">No category metrics available yet.</p>`;
+        } else {
+            const maxBytes = Math.max(...categories.map(c => Number(c.total_bytes || 0)), 1);
+            catEl.innerHTML = `<div class="bar-list">${categories.slice(0, 6).map(cat => {
+                const bytes = Number(cat.total_bytes || 0);
+                const pct = Math.max(4, Math.round((bytes / maxBytes) * 100));
+                return `
+                    <div class="bar-row">
+                        <div class="bar-meta">
+                            <strong>${esc(cat.category)}</strong>
+                            <span>${cat.count} docs &bull; ${formatBytes(bytes)}</span>
+                        </div>
+                        <div class="bar-track">
+                            <div class="bar-fill" style="width:${pct}%"></div>
+                        </div>
+                    </div>
+                `;
+            }).join("")}</div>`;
+        }
     }
 }
 
@@ -329,19 +416,20 @@ function clearSearch() {
 
 
 // ═════════════════════════════════════════════════════════════════════════
-// 5. FORM VALIDATION & CREATE (Add & Verify Record with SHA-256 Hashing)
+// 5. FORM VALIDATION & CREATE (Text Payload or File Upload)
 // ═════════════════════════════════════════════════════════════════════════
 
-function validateRecordInputs(fieldIds, messageId) {
+function validateRecordInputs(fieldIds, messageId, requireDataText = true) {
     const fields = {
         name: document.getElementById(fieldIds.name),
         email: document.getElementById(fieldIds.email),
         phone: document.getElementById(fieldIds.phone),
         category: document.getElementById(fieldIds.category),
-        data: document.getElementById(fieldIds.data),
+        data: fieldIds.data ? document.getElementById(fieldIds.data) : null,
     };
 
     Object.values(fields).forEach(el => el?.classList.remove("input-error"));
+    document.querySelector(".file-drop-box")?.classList.remove("input-error");
     clearInlineMessage(messageId);
 
     const payload = {
@@ -349,7 +437,7 @@ function validateRecordInputs(fieldIds, messageId) {
         email: fields.email.value.trim().toLowerCase(),
         phone: fields.phone.value.trim(),
         category: fields.category.value.trim(),
-        data: fields.data.value.trim(),
+        data: fields.data ? fields.data.value.trim() : "",
     };
 
     const errors = [];
@@ -372,9 +460,24 @@ function validateRecordInputs(fieldIds, messageId) {
         errors.push("Category must be 2–50 characters");
         invalidEls.push(fields.category);
     }
-    if (payload.data.length < 1) {
-        errors.push("Data Content cannot be empty");
-        invalidEls.push(fields.data);
+
+    if (requireDataText) {
+        if (payload.data.length < 1) {
+            errors.push("Data Content cannot be empty");
+            invalidEls.push(fields.data);
+        }
+    } else {
+        const file = document.getElementById("recordFile")?.files?.[0];
+        if (!file) {
+            errors.push("Please select a file to upload");
+            document.querySelector(".file-drop-box")?.classList.add("input-error");
+        } else if (file.size === 0) {
+            errors.push("Uploaded file cannot be empty");
+            document.querySelector(".file-drop-box")?.classList.add("input-error");
+        } else if (file.size > MAX_UPLOAD_BYTES) {
+            errors.push("File exceeds the 5 MB limit");
+            document.querySelector(".file-drop-box")?.classList.add("input-error");
+        }
     }
 
     if (errors.length > 0) {
@@ -390,40 +493,59 @@ function validateRecordInputs(fieldIds, messageId) {
 async function addRecord(event) {
     event.preventDefault();
 
+    const isFileMode = currentInputMode === "file";
     const payload = validateRecordInputs(
-        { name: "name", email: "email", phone: "phone", category: "category", data: "data" },
-        "createMessage"
+        {
+            name: "name",
+            email: "email",
+            phone: "phone",
+            category: "category",
+            data: isFileMode ? null : "data",
+        },
+        "createMessage",
+        !isFileMode
     );
     if (!payload) return;
 
     const btn = document.getElementById("addSubmitBtn");
     btn.disabled = true;
-    btn.textContent = "Verifying & Hashing…";
+    btn.textContent = isFileMode ? "Hashing Uploaded File…" : "Verifying & Hashing…";
 
     try {
-        const res = await fetch(`${API}/records/add`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-        });
+        let res;
+        if (isFileMode) {
+            const formData = new FormData();
+            formData.append("name", payload.name);
+            formData.append("email", payload.email);
+            formData.append("phone", payload.phone);
+            formData.append("category", payload.category);
+            formData.append("file", document.getElementById("recordFile").files[0]);
+            res = await fetch(`${API}/records/upload`, { method: "POST", body: formData });
+        } else {
+            res = await fetch(`${API}/records/add`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+        }
+
         const result = await res.json();
 
-        if (res.ok) {
-            if (result.status === "success") {
-                toast(`Unique record stored! SHA-256: ${result.content_hash.substring(0, 10)}… (${result.size_bytes} bytes)`, "success");
-                event.target.reset();
-                clearInlineMessage("createMessage");
-            } else if (result.status === "rejected") {
-                let msg = result.message;
-                if (result.duplicate_fields?.length) {
-                    msg += " Redundant field(s): " + result.duplicate_fields.join(", ");
-                }
-                if (result.bytes_saved) {
-                    msg += ` [Prevented ${result.bytes_saved} bytes of duplicate cloud storage]`;
-                }
-                toast(msg, "error");
-                showInlineMessage("createMessage", msg, "error");
+        if (res.ok && result.status === "success") {
+            toast(`Unique record stored! SHA-256: ${result.content_hash.substring(0, 10)}… (${result.size_bytes} bytes)`, "success");
+            event.target.reset();
+            updateSelectedFileInfo();
+            clearInlineMessage("createMessage");
+        } else if (res.status === 409 || result.status === "rejected") {
+            let msg = result.message;
+            if (result.duplicate_fields?.length) {
+                msg += " Redundant field(s): " + result.duplicate_fields.join(", ");
             }
+            if (result.bytes_saved) {
+                msg += ` [Prevented ${result.bytes_saved} bytes of duplicate cloud storage]`;
+            }
+            toast(msg, "error");
+            showInlineMessage("createMessage", msg, "error");
         } else {
             const errMsg = extractError(result);
             toast(errMsg, "error");
@@ -455,6 +577,9 @@ async function openViewModal(id) {
         const res = await fetch(`${API}/records/${id}`);
         if (!res.ok) throw new Error("Document not found");
         const r = await res.json();
+        const fileField = r.metadata?.filename
+            ? `<div class="view-field"><span class="view-label">Uploaded Filename</span><span>${esc(r.metadata.filename)}</span></div>`
+            : "";
 
         body.innerHTML = `
             <div class="view-grid">
@@ -494,6 +619,7 @@ async function openViewModal(id) {
                     <span class="view-label">Embedded Metadata (BSON Subdocument)</span>
                     <code>${esc(JSON.stringify(r.metadata || {}))}</code>
                 </div>
+                ${fileField}
                 <div class="view-field">
                     <span class="view-label">Created At (BSON ISODate)</span>
                     <span>${fmtDate(r.created_at)}</span>
@@ -560,7 +686,8 @@ async function submitEditRecord(event) {
 
     const payload = validateRecordInputs(
         { name: "editName", email: "editEmail", phone: "editPhone", category: "editCategory", data: "editData" },
-        "editMessage"
+        "editMessage",
+        true
     );
     if (!payload) return;
 
@@ -577,20 +704,17 @@ async function submitEditRecord(event) {
         });
         const result = await res.json();
 
-        if (res.ok) {
-            if (result.status === "success") {
-                closeEditModal();
-                toast(result.message, "success");
-                await loadDashboard();
-            } else if (result.status === "rejected") {
-                let msg = result.message;
-                if (result.duplicate_fields?.length) {
-                    msg += " Duplicate: " + result.duplicate_fields.join(", ");
-                }
-                showInlineMessage("editMessage", msg, "error");
-                await loadStatistics();
-                await loadDuplicateLogs();
+        if (res.ok && result.status === "success") {
+            closeEditModal();
+            toast(result.message, "success");
+            await loadDashboard();
+        } else if (res.status === 409 || result.status === "rejected") {
+            let msg = result.message;
+            if (result.duplicate_fields?.length) {
+                msg += " Duplicate: " + result.duplicate_fields.join(", ");
             }
+            showInlineMessage("editMessage", msg, "error");
+            await Promise.all([loadStatistics(), loadDuplicateLogs()]);
         } else {
             showInlineMessage("editMessage", extractError(result), "error");
         }
@@ -675,7 +799,105 @@ function closeAllModals() {
 
 
 // ═════════════════════════════════════════════════════════════════════════
-// 9. VIVA & ACADEMIC EVALUATION TOOLS
+// 9. EXPORT (CSV / JSON)
+// ═════════════════════════════════════════════════════════════════════════
+
+async function fetchAllPages(buildUrl, listKey) {
+    const items = [];
+    let page = 1;
+    let totalPages = 1;
+
+    do {
+        const res = await fetch(buildUrl(page));
+        if (!res.ok) throw new Error("Export fetch failed");
+        const data = await res.json();
+        items.push(...(data[listKey] || []));
+        totalPages = data.pages || 1;
+        page += 1;
+    } while (page <= totalPages);
+
+    return items;
+}
+
+function toCsv(headers, rows) {
+    const escapeCell = val => {
+        const str = val == null ? "" : String(val);
+        return `"${str.replace(/"/g, '""')}"`;
+    };
+    return [
+        headers.map(escapeCell).join(","),
+        ...rows.map(row => row.map(escapeCell).join(",")),
+    ].join("\r\n");
+}
+
+function downloadFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+}
+
+async function exportRecords(format) {
+    try {
+        const records = await fetchAllPages(page => {
+            const params = new URLSearchParams({ page, limit: 100 });
+            if (currentSearch) params.set("search", currentSearch);
+            if (currentCategory) params.set("category", currentCategory);
+            return `${API}/records/?${params}`;
+        }, "records");
+
+        if (records.length === 0) {
+            toast("No matching records to export.", "info");
+            return;
+        }
+
+        if (format === "json") {
+            downloadFile("clouddataguard-records.json", JSON.stringify(records, null, 2), "application/json");
+        } else {
+            const headers = ["ID", "Name", "Email", "Phone", "Category", "SHA-256 Hash", "Size (Bytes)", "Status", "Created At", "Data"];
+            const rows = records.map(r => [
+                r.id, r.name, r.email, r.phone, r.category,
+                r.content_hash || "", r.size_bytes || 0, r.status, r.created_at || "", r.data,
+            ]);
+            downloadFile("clouddataguard-records.csv", toCsv(headers, rows), "text/csv;charset=utf-8");
+        }
+        toast(`Exported ${records.length} record(s) as ${format.toUpperCase()}.`, "success");
+    } catch {
+        toast("Unable to export records.", "error");
+    }
+}
+
+async function exportAuditLogsCsv() {
+    try {
+        const logs = await fetchAllPages(
+            page => `${API}/records/logs/duplicates?page=${page}&limit=100`,
+            "logs"
+        );
+        if (logs.length === 0) {
+            toast("No duplicate audit logs to export.", "info");
+            return;
+        }
+        const headers = ["ID", "Email", "Phone", "Category", "SHA-256 Hash", "Duplicate Fields", "Bytes Saved", "Detected At"];
+        const rows = logs.map(l => [
+            l.id, l.email, l.phone, l.category || "",
+            l.content_hash || "", (l.duplicate_fields || []).join("; "),
+            l.bytes_saved || 0, l.detected_at || "",
+        ]);
+        downloadFile("clouddataguard-audit-logs.csv", toCsv(headers, rows), "text/csv;charset=utf-8");
+        toast(`Exported ${logs.length} audit log(s) as CSV.`, "success");
+    } catch {
+        toast("Unable to export duplicate audit logs.", "error");
+    }
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════
+// 10. VIVA & ACADEMIC EVALUATION TOOLS
 // ═════════════════════════════════════════════════════════════════════════
 
 function switchTab(tabId) {
@@ -841,6 +1063,7 @@ async function runExplain() {
 }
 
 function fillSampleData() {
+    setInputMode("text");
     const demoCategories = ["Computer Science", "Cloud Architecture", "NoSQL Databases", "Cybersecurity", "Data Engineering"];
     const rand = Math.floor(Math.random() * 900) + 100;
     document.getElementById("name").value = `Student Candidate ${rand}`;
@@ -857,7 +1080,7 @@ function fillSampleData() {
 
 
 // ═════════════════════════════════════════════════════════════════════════
-// 10. NOTIFICATIONS & UTILITIES
+// 11. NOTIFICATIONS & UTILITIES
 // ═════════════════════════════════════════════════════════════════════════
 
 function toast(message, type = "info") {

@@ -1,8 +1,11 @@
+import os
 import re
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from pymongo.errors import DuplicateKeyError
 from bson import ObjectId
 
@@ -10,9 +13,12 @@ from backend.app.database import (
     records_collection,
     duplicate_logs_collection,
     compute_content_hash,
+    compute_bytes_hash,
     compute_size_bytes,
 )
-from backend.app.schemas import RecordCreate, RecordUpdate
+from backend.app.schemas import RecordCreate, RecordUpdate, RecordUploadMeta
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB limit for uploaded files
 
 router = APIRouter(
     prefix="/records",
@@ -64,32 +70,27 @@ def _serialize(record: dict) -> dict:
 
 
 # ─────────────────────────────────────────────────────────
-# CREATE  –  POST /records/add & POST /records/
+# CREATE  –  POST /records, POST /records/add & POST /records/upload
 # ─────────────────────────────────────────────────────────
 
-@router.post("", summary="Add a new record (Create)")
-@router.post("/add", summary="Add a new record (Create alias)")
-def add_record(record: RecordCreate):
-    """
-    Creates a new unique record in MongoDB with SHA-256 redundancy detection.
-    
-    Duplicates are detected on:
-    1. Email address
-    2. Phone number
-    3. Content Hash (Identical data redundancy)
-    """
-    email = str(record.email).lower().strip()
-    phone = record.phone.strip()
-    content_hash = compute_content_hash(record.data)
-    size_bytes = compute_size_bytes(record.data)
-
-    # Check for existing duplicate records
+def _store_unique_record(
+    *,
+    name: str,
+    email: str,
+    phone: str,
+    category: str,
+    data: str,
+    content_hash: str,
+    size_bytes: int,
+    metadata: dict,
+):
+    """Checks for duplicates, logs blocked redundancies (409), or inserts a new record (201)."""
     existing = records_collection.find_one(
         {
             "$or": [
                 {"email": email},
                 {"phone": phone},
-                {"content_hash": content_hash}
+                {"content_hash": content_hash},
             ]
         }
     )
@@ -103,36 +104,34 @@ def add_record(record: RecordCreate):
         if existing.get("content_hash") == content_hash:
             dup_fields.append("content_hash (identical data payload)")
 
-        # Log redundancy removal event
         _log_duplicate(
             email=email,
             phone=phone,
             content_hash=content_hash,
-            category=record.category.strip(),
+            category=category,
             dup_fields=dup_fields,
             size_bytes=size_bytes,
         )
 
-        return {
-            "status":           "rejected",
-            "message":          "Redundant data detected. Storage of duplicate content was prevented.",
-            "duplicate_fields": dup_fields,
-            "bytes_saved":      size_bytes
-        }
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "status":           "rejected",
+                "message":          "Redundant data detected. Storage of duplicate content was prevented.",
+                "duplicate_fields": dup_fields,
+                "bytes_saved":      size_bytes,
+            },
+        )
 
-    # Prepare document for insertion
     new_record = {
-        "name":         record.name.strip(),
+        "name":         name,
         "email":        email,
         "phone":        phone,
-        "category":     record.category.strip(),
-        "data":         record.data.strip(),
+        "category":     category,
+        "data":         data,
         "content_hash": content_hash,
         "size_bytes":   size_bytes,
-        "metadata": {
-            "encoding":     "utf-8",
-            "content_type": "text/plain"
-        },
+        "metadata":     metadata,
         "status":       "verified",
         "created_at":   datetime.now(timezone.utc),
         "updated_at":   None,
@@ -145,24 +144,123 @@ def add_record(record: RecordCreate):
             email=email,
             phone=phone,
             content_hash=content_hash,
-            category=record.category.strip(),
+            category=category,
             dup_fields=["unique_index_constraint"],
             size_bytes=size_bytes,
         )
-        return {
-            "status":           "rejected",
-            "message":          "Redundant data detected via database unique index constraint. Record not added.",
-            "duplicate_fields": ["unique_index_constraint"],
-            "bytes_saved":      size_bytes,
-        }
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "status":           "rejected",
+                "message":          "Redundant data detected via database unique index constraint. Record not added.",
+                "duplicate_fields": ["unique_index_constraint"],
+                "bytes_saved":      size_bytes,
+            },
+        )
 
     return {
         "status":       "success",
         "message":      "Unique and verified record added successfully.",
         "record_id":    str(result.inserted_id),
         "content_hash": content_hash,
-        "size_bytes":   size_bytes
+        "size_bytes":   size_bytes,
     }
+
+
+@router.post("", status_code=status.HTTP_201_CREATED, summary="Add a new record (Create)")
+@router.post("/add", status_code=status.HTTP_201_CREATED, summary="Add a new record (Create alias)")
+def add_record(record: RecordCreate):
+    """
+    Creates a new unique record in MongoDB with SHA-256 redundancy detection.
+
+    Duplicates are detected on:
+    1. Email address
+    2. Phone number
+    3. Content Hash (Identical data redundancy)
+    """
+    return _store_unique_record(
+        name=record.name,
+        email=str(record.email).lower().strip(),
+        phone=record.phone,
+        category=record.category,
+        data=record.data,
+        content_hash=compute_content_hash(record.data),
+        size_bytes=compute_size_bytes(record.data),
+        metadata={"encoding": "utf-8", "content_type": "text/plain", "source": "text_input"},
+    )
+
+
+@router.post("/upload", status_code=status.HTTP_201_CREATED, summary="Upload and deduplicate a file")
+async def upload_record_file(
+    name: str = Form(...),
+    email: str = Form(...),
+    phone: str = Form(...),
+    category: str = Form(...),
+    file: UploadFile = File(...),
+):
+    """
+    Hashes an uploaded file (UTF-8 text or binary) via SHA-256, checks for
+    duplicate identity or identical content, and stores or logs the attempt.
+    """
+    try:
+        meta = RecordUploadMeta(name=name, email=email, phone=phone, category=category)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=exc.errors(include_url=False, include_context=False),
+        )
+
+    raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw_bytes) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Uploaded file is empty.",
+        )
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Uploaded file exceeds 5 MB limit.",
+        )
+
+    safe_filename = os.path.basename(file.filename or "uploaded_file")
+    content_type = file.content_type or "application/octet-stream"
+
+    is_text = False
+    stored_data = ""
+    if b"\x00" not in raw_bytes:
+        try:
+            decoded = raw_bytes.decode("utf-8").strip()
+            if decoded:
+                is_text = True
+                stored_data = decoded
+        except UnicodeDecodeError:
+            is_text = False
+
+    if is_text:
+        content_hash = compute_content_hash(stored_data)
+        size_bytes = compute_size_bytes(stored_data)
+        encoding = "utf-8"
+    else:
+        content_hash = compute_bytes_hash(raw_bytes)
+        size_bytes = len(raw_bytes)
+        stored_data = f"[Binary File: {safe_filename} | {content_type} | {size_bytes} bytes]"
+        encoding = "binary"
+
+    return _store_unique_record(
+        name=meta.name,
+        email=str(meta.email).lower().strip(),
+        phone=meta.phone,
+        category=meta.category,
+        data=stored_data,
+        content_hash=content_hash,
+        size_bytes=size_bytes,
+        metadata={
+            "encoding": encoding,
+            "content_type": content_type,
+            "filename": safe_filename,
+            "source": "file_upload",
+        },
+    )
 
 
 # ─────────────────────────────────────────────────────────
@@ -516,12 +614,15 @@ def update_record(record_id: str, updates: RecordUpdate):
                 size_bytes=attempted_size,
             )
 
-            return {
-                "status":           "rejected",
-                "message":          "Update rejected — duplicate data detected in existing record.",
-                "duplicate_fields": dup_fields,
-                "bytes_saved":      attempted_size,
-            }
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "status":           "rejected",
+                    "message":          "Update rejected — duplicate data detected in existing record.",
+                    "duplicate_fields": dup_fields,
+                    "bytes_saved":      attempted_size,
+                },
+            )
 
     try:
         records_collection.update_one(
@@ -538,12 +639,15 @@ def update_record(record_id: str, updates: RecordUpdate):
             dup_fields=["unique_index_constraint"],
             size_bytes=attempted_size,
         )
-        return {
-            "status":           "rejected",
-            "message":          "Update rejected — duplicate key constraint violation.",
-            "duplicate_fields": ["unique_index_constraint"],
-            "bytes_saved":      attempted_size,
-        }
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "status":           "rejected",
+                "message":          "Update rejected — duplicate key constraint violation.",
+                "duplicate_fields": ["unique_index_constraint"],
+                "bytes_saved":      attempted_size,
+            },
+        )
 
     return {
         "status":  "success",

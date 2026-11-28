@@ -36,6 +36,13 @@ class RecordCreate(_NormalizedRecordBase):
     data: str = Field(..., min_length=1, description="Raw data or file content text to be stored")
 
 
+class RecordUploadMeta(_NormalizedRecordBase):
+    name: str = Field(..., min_length=2, max_length=100, description="Full name of person or document owner")
+    email: EmailStr = Field(..., description="Unique email address")
+    phone: str = Field(..., min_length=10, max_length=15, description="Unique phone number")
+    category: str = Field(..., min_length=2, max_length=50, description="Category classification, e.g., Student, Finance")
+
+
 class RecordUpdate(_NormalizedRecordBase):
     name: Optional[str] = Field(None, min_length=2, max_length=100)
     email: Optional[EmailStr] = None

@@ -1,19 +1,34 @@
+from contextlib import asynccontextmanager
 import logging
 import os
 from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.app.database import client
+from backend.app.database import client, init_database
 from backend.app.routes.records import router as records_router, get_statistics
 
 logger = logging.getLogger(__name__)
 
+FRONTEND_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+    "frontend",
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initializes MongoDB indexes and strict schemas at application startup."""
+    init_database()
+    yield
+
+
 app = FastAPI(
     title="CloudDataGuard",
     description="Intelligent NoSQL Cloud-Based Data Redundancy Removal System",
-    version="2.0.0"
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
 # ========================================
@@ -29,18 +44,19 @@ app.add_middleware(
 
 
 # ========================================
-# Home
+# Home Redirect & Favicon
 # ========================================
-@app.get("/", summary="API Root Status")
+@app.get("/", summary="Redirect to Dashboard", include_in_schema=False)
 def home():
-    return {
-        "project": "CloudDataGuard — MongoDB-Based Data Redundancy Removal System",
-        "system": "Intelligent NoSQL Data Redundancy Removal",
-        "status": "online",
-        "version": "2.0.0",
-        "docs": "/docs",
-        "frontend": "/frontend/index.html"
-    }
+    return RedirectResponse(url="/frontend/index.html", status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    icon_path = os.path.join(FRONTEND_PATH, "favicon.svg")
+    if os.path.exists(icon_path):
+        return FileResponse(icon_path, media_type="image/svg+xml")
+    return JSONResponse(status_code=status.HTTP_204_NO_CONTENT, content=None)
 
 
 # ========================================
@@ -52,7 +68,7 @@ def database_status():
         client.admin.command("ping")
         return {
             "database": "MongoDB",
-            "status": "connected"
+            "status": "connected",
         }
     except Exception:
         logger.exception("MongoDB connection health check failed")
@@ -60,8 +76,8 @@ def database_status():
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={
                 "database": "MongoDB",
-                "status": "connection failed"
-            }
+                "status": "connection failed",
+            },
         )
 
 
@@ -82,14 +98,9 @@ app.include_router(records_router)
 # ========================================
 # Frontend Static Files
 # ========================================
-frontend_path = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
-    "frontend"
-)
-
-if os.path.exists(frontend_path):
+if os.path.exists(FRONTEND_PATH):
     app.mount(
         "/frontend",
-        StaticFiles(directory=frontend_path, html=True),
-        name="frontend"
+        StaticFiles(directory=FRONTEND_PATH, html=True),
+        name="frontend",
     )

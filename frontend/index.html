@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CloudDataGuard — Intelligent NoSQL Data Redundancy Removal System</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -80,12 +81,40 @@
             </div>
         </section>
 
+        <!-- ── Visual Storage & Category Analytics ── -->
+        <section class="card chart-card">
+            <div class="section-header">
+                <div>
+                    <h2>📈 Visual Storage Savings &amp; Category Distribution</h2>
+                    <p>Real-time storage footprint comparison and per-category breakdown powered by MongoDB <code>$facet</code> aggregation.</p>
+                </div>
+            </div>
+            <div class="charts-grid">
+                <div class="chart-panel">
+                    <h3>Storage Efficiency (Active vs Saved)</h3>
+                    <div id="storageChartContainer">
+                        <p class="empty">Loading storage analytics…</p>
+                    </div>
+                </div>
+                <div class="chart-panel">
+                    <h3>Category Storage Breakdown</h3>
+                    <div id="categoryChartContainer">
+                        <p class="empty">Loading category distribution…</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
         <!-- ── CREATE OPERATION: Add New Record ── -->
         <section class="card">
             <div class="section-header">
                 <div>
                     <h2>➕ Create Record — Add &amp; Verify Data</h2>
-                    <p>Submits record to MongoDB with automatic <strong>SHA-256 cryptographic content hashing</strong> and multi-field redundancy detection.</p>
+                    <p>Submits text payloads or uploaded files to MongoDB with automatic <strong>SHA-256 cryptographic hashing</strong> and multi-field redundancy detection.</p>
+                </div>
+                <div class="mode-toggle" role="group" aria-label="Payload input mode">
+                    <button type="button" class="mode-btn active" data-input-mode="text">📝 Text Payload</button>
+                    <button type="button" class="mode-btn" data-input-mode="file">📎 Upload File</button>
                 </div>
             </div>
 
@@ -111,9 +140,17 @@
                         <input type="text" id="category" placeholder="e.g. Student, Research, Finance" required minlength="2" maxlength="50">
                     </div>
 
-                    <div class="form-group full-width">
+                    <div class="form-group full-width" id="textPayloadGroup">
                         <label for="data">Data Content / Payload <span class="req">* (Hashed via SHA-256)</span></label>
                         <textarea id="data" placeholder="Enter text or file payload to be stored. Identical content is automatically detected and deduplicated." required></textarea>
+                    </div>
+
+                    <div class="form-group full-width hidden" id="fileUploadGroup">
+                        <label for="recordFile">Upload File for SHA-256 Deduplication <span class="req">* (Max 5 MB)</span></label>
+                        <div class="file-drop-box">
+                            <input type="file" id="recordFile">
+                            <span id="selectedFileInfo" class="file-meta-pill">No file selected</span>
+                        </div>
                     </div>
                 </div>
 
@@ -138,6 +175,8 @@
                     <p>Unique documents stored in the MongoDB <code>records</code> collection with BSON types and SHA-256 checksums.</p>
                 </div>
                 <div class="header-actions">
+                    <button type="button" class="secondary-btn-sm" id="exportCsvBtn">⬇ Export CSV</button>
+                    <button type="button" class="secondary-btn-sm" id="exportJsonBtn">⬇ Export JSON</button>
                     <button type="button" class="secondary-btn" id="refreshDashboardBtn">↻ Refresh List</button>
                 </div>
             </div>
@@ -263,9 +302,12 @@
 
             <!-- Tab 4: Redundancy Audit Logs -->
             <div id="tabDuplicates" class="tab-pane">
-                <div class="tab-header">
-                    <h3>Redundancy Removal History (<code>duplicate_logs</code> collection)</h3>
-                    <p>Audit trail of all duplicate attempts intercepted and prevented from consuming cloud storage.</p>
+                <div class="tab-header tab-header-row">
+                    <div>
+                        <h3>Redundancy Removal History (<code>duplicate_logs</code> collection)</h3>
+                        <p>Audit trail of all duplicate attempts intercepted and prevented from consuming cloud storage.</p>
+                    </div>
+                    <button type="button" class="secondary-btn-sm" id="exportAuditCsvBtn">⬇ Export Audit CSV</button>
                 </div>
                 <div class="table-wrapper">
                     <table>

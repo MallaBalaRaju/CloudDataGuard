@@ -106,17 +106,18 @@ $$\text{Deduplication Ratio (\%)} = \frac{\text{Duplicates Blocked}}{\text{Total
 
 | Method | Endpoint | Description | Status Codes |
 |---|---|---|---|
-| `GET` | `/` | API Healthcheck & root information | 200 |
+| `GET` | `/` | Redirects to frontend dashboard (`/frontend/index.html`) | 307 |
 | `GET` | `/database-status` | Checks real-time MongoDB ping | 200, 500 |
-| `POST` | `/records` (or `/records/add`) | **Create**: Adds unique record with SHA-256 hash | 200 (Success/Rejected), 422 |
+| `POST` | `/records` (or `/records/add`) | **Create**: Adds unique record with SHA-256 hash | 201, 409 (Duplicate), 422 |
+| `POST` | `/records/upload` | **Upload**: Hashes & deduplicates uploaded file (max 5 MB) | 201, 409 (Duplicate), 413, 422 |
 | `GET` | `/records` | **Read All**: Retrieves records with search & pagination | 200 |
 | `GET` | `/records/{id}` | **Read One**: Retrieves single document by ObjectId | 200, 400, 404 |
-| `PUT` | `/records/{id}` | **Update**: Updates document fields & recalculates hash | 200, 400, 404 |
+| `PUT` | `/records/{id}` | **Update**: Updates document fields & recalculates hash | 200, 400, 404, 409 |
 | `DELETE` | `/records/{id}` | **Delete**: Permanently removes document from MongoDB | 200, 400, 404 |
-| `GET` | `/records/stats` (or `/stats`) | **Aggregation**: Returns category stats & storage savings | 200 |
+| `GET` | `/records/stats` (or `/stats`) | **Aggregation**: Returns `$facet` category stats & storage savings | 200 |
 | `GET` | `/records/indexes` | **Indexing**: Lists all active indexes on collections | 200 |
-| `GET` | `/records/explain` | **Explain**: Demonstrates query execution plan | 200, 500 |
-| `GET` | `/records/logs/duplicates` | **Audit**: Retrieves duplicate rejection logs | 200 |
+| `GET` | `/records/explain` | **Explain**: Demonstrates query execution plan | 200, 422, 500 |
+| `GET` | `/records/logs/duplicates` | **Audit**: Retrieves paginated duplicate rejection logs | 200 |
 
 ---
 
@@ -169,23 +170,24 @@ cd c:\Btech\Nosql\project\CloudDataGuard
 
 ### Verified Test Suite Results:
 ```text
-tests/test_crud_and_nosql.py::test_1_database_connection PASSED          [  6%]
-tests/test_crud_and_nosql.py::test_2_create_record_with_sha256_hash PASSED [ 12%]
-tests/test_crud_and_nosql.py::test_3_read_all_records_and_search_filters PASSED [ 18%]
-tests/test_crud_and_nosql.py::test_4_read_single_record PASSED           [ 25%]
-tests/test_crud_and_nosql.py::test_5_update_record PASSED                [ 31%]
-tests/test_crud_and_nosql.py::test_6_duplicate_detection_by_email PASSED [ 37%]
-tests/test_crud_and_nosql.py::test_7_duplicate_detection_by_phone PASSED [ 43%]
-tests/test_crud_and_nosql.py::test_8_duplicate_detection_by_content_hash PASSED [ 50%]
-tests/test_crud_and_nosql.py::test_9_update_duplicate_rejection_and_empty_update PASSED [ 56%]
-tests/test_crud_and_nosql.py::test_10_validation_errors_and_whitespace_normalization PASSED [ 62%]
-tests/test_crud_and_nosql.py::test_11_invalid_and_nonexistent_ids PASSED [ 68%]
-tests/test_crud_and_nosql.py::test_12_aggregation_framework PASSED       [ 75%]
-tests/test_crud_and_nosql.py::test_13_indexes_inspection PASSED          [ 81%]
-tests/test_crud_and_nosql.py::test_14_query_explain_plan_and_field_allowlist PASSED [ 87%]
-tests/test_crud_and_nosql.py::test_15_duplicate_logs_pagination PASSED   [ 93%]
-tests/test_crud_and_nosql.py::test_16_delete_record PASSED               [100%]
-======================== 16 passed, 1 warning in 1.13s ========================
+tests/test_crud_and_nosql.py::test_1_database_connection_and_root_routes PASSED [  5%]
+tests/test_crud_and_nosql.py::test_2_create_record_with_sha256_hash PASSED [ 11%]
+tests/test_crud_and_nosql.py::test_3_read_all_records_and_search_filters PASSED [ 17%]
+tests/test_crud_and_nosql.py::test_4_read_single_record PASSED           [ 23%]
+tests/test_crud_and_nosql.py::test_5_update_record PASSED                [ 29%]
+tests/test_crud_and_nosql.py::test_6_duplicate_detection_by_email PASSED [ 35%]
+tests/test_crud_and_nosql.py::test_7_duplicate_detection_by_phone PASSED [ 41%]
+tests/test_crud_and_nosql.py::test_8_duplicate_detection_by_content_hash PASSED [ 47%]
+tests/test_crud_and_nosql.py::test_9_update_duplicate_rejection_and_empty_update PASSED [ 52%]
+tests/test_crud_and_nosql.py::test_10_validation_errors_and_strict_json_schema PASSED [ 58%]
+tests/test_crud_and_nosql.py::test_11_invalid_and_nonexistent_ids PASSED [ 64%]
+tests/test_crud_and_nosql.py::test_12_aggregation_framework PASSED       [ 70%]
+tests/test_crud_and_nosql.py::test_13_indexes_inspection PASSED          [ 76%]
+tests/test_crud_and_nosql.py::test_14_query_explain_plan_and_field_allowlist PASSED [ 82%]
+tests/test_crud_and_nosql.py::test_15_duplicate_logs_pagination PASSED   [ 88%]
+tests/test_crud_and_nosql.py::test_16_file_upload_deduplication PASSED   [ 94%]
+tests/test_crud_and_nosql.py::test_17_delete_record PASSED               [100%]
+======================== 17 passed, 1 warning in 5.09s ========================
 ```
 
 ---
